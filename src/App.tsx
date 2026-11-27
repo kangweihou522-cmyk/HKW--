@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  Archive, BookOpen, Check, ChevronRight, CircleAlert, FolderInput, Menu, Pencil, Pin, Plus, Search,
+  Archive, BookMarked, BookOpen, Check, ChevronRight, CircleAlert, FileOutput, FolderInput, Link2, Menu, Pencil, Pin, Plus, Search,
   Settings2, Sparkles, Trash2, Undo2, X,
 } from 'lucide-react'
 import { call, errorMessage, groupPath, shortDate, sortNotes, turnMarkdown } from './api'
@@ -10,8 +10,9 @@ import { EmptyNote, NotePane } from './NotePane'
 import type { EditorHandle } from './NotePane'
 import { SearchDialog } from './SearchDialog'
 import { Settings } from './Settings'
+import { BacklinksDialog, SourceCatalog } from './Sources'
 import { Sidebar } from './Sidebar'
-import type { Account, Group, Library, Note, NoteSummary, Selection, Turn, Workspace } from './types'
+import type { Account, Group, Library, LinkedNote, Note, NoteLink, NoteSummary, Selection, Turn, Workspace } from './types'
 import { IconButton, Modal } from './ui'
 import { useDraft } from './useDraft'
 
@@ -23,6 +24,8 @@ type NameMode =
 
 type AppDialog =
   | { kind: 'search' }
+  | { kind: 'sources' }
+  | { kind: 'backlinks' }
   | { kind: 'settings'; startTab: 'chat' | 'data' }
   | { kind: 'name'; params: NameMode }
   | { kind: 'group'; group: Group }
@@ -74,6 +77,8 @@ function MoveDialog({ groups, groupId, onMove, dismiss }: { groups: Group[]; gro
 
 export function App() {
   const [libraries, setLibraries] = useState<Library[]>([])
+  const [workspaceId, setWorkspaceId] = useState('')
+  const [jump, setJump] = useState<{ anchor: string | null; request: number } | null>(null)
   const [workspace, setWorkspace] = useState<Workspace | null>(null)
   const [groupId, setGroupId] = useState<string | null>(null)
   const [expanded, setExpanded] = useState(new Set<string>())
@@ -105,7 +110,8 @@ export function App() {
       ? { ...current, notes: sortNotes([...current.notes.filter(note => note.id !== item.id), item]) }
       : current)
   }, [])
-  const draft = useDraft(updateSummary)
+  const rememberPosition = useCallback(async () => { await editor.current?.savePosition() }, [])
+  const draft = useDraft(updateSummary, rememberPosition)
   const { note, load, flush } = draft
   const libraryId = workspace?.library.id
   const currentGroup = workspace?.groups.find(group => group.id === groupId) || null
@@ -138,6 +144,7 @@ export function App() {
     async function start() {
       try {
         const result = await call('bootstrap', undefined)
+        setWorkspaceId(result.workspaceId)
         setLibraries(result.libraries)
         if (result.workspace) {
           const current = result.workspace
@@ -147,6 +154,7 @@ export function App() {
             || null
           const opened = id ? await call('note:open', { noteId: id }) : null
           updateSelection(current, group, opened)
+          if (opened?.position?.reading) setReading(true)
         }
       } catch (issue) { setStartupError(errorMessage(issue)) }
       finally { setLoaded(true) }
@@ -156,6 +164,7 @@ export function App() {
 
   function updateSelection(next: Workspace, group: string | null, opened: Note | null, newTitle = false) {
     setWorkspace(next)
+    setJump(null)
     setGroupId(group)
     load(opened)
     setFocusId(newTitle ? opened?.id || null : null)
@@ -181,6 +190,7 @@ export function App() {
     handling.current = true
     try {
       if (!await flush()) throw new Error('请先解决笔记保存错误。')
+      await rememberPosition()
       await task()
       return true
     } catch (issue) {
@@ -206,6 +216,22 @@ export function App() {
       dismiss()
       setMobileNav(false)
     })
+  }
+
+  function openReferenceNote(link: LinkedNote | NoteLink) {
+    void run(async () => {
+      const id = 'noteId' in link ? link.noteId : link.id
+      const target = await call('note:open', { noteId: id })
+      if (id !== note?.id) await choose(await call('workspace', { libraryId: target.libraryId }), target.groupId, id)
+      setJump({ anchor: 'anchor' in link ? link.anchor : null, request: Date.now() })
+      dismiss()
+      setMobileNav(false)
+    })
+  }
+
+  async function beforeStorage() {
+    if (!await flush()) throw new Error('请先保存当前笔记，再操作工作区。')
+    await rememberPosition()
   }
 
   function openLibrary(id: string) {
@@ -352,6 +378,7 @@ export function App() {
           <Search size={18} /><span>搜索笔记</span><kbd>Ctrl K</kbd>
         </button>
         <div className="header-actions">
+          {workspaceId && <button className="button outline sources-toggle" onClick={() => setDialog({ kind: 'sources' })}><BookMarked size={17} /><span>文献</span></button>}
           <button className="button ai-toggle" aria-pressed={showAi} onClick={() => {
             if (reading) { setReading(false); setAiOpen(true) }
             else setAiOpen(current => !current)
@@ -378,7 +405,8 @@ export function App() {
                 status={draft.status} saveError={draft.saveError} save={flush}
                 onTitle={title => draft.update({ title })} onBody={(body, contentText) => draft.update({ body, contentText })}
                 onError={notifyError} onOptions={() => setDialog({ kind: 'note' })} onGroup={openGroup}
-                register={registerEditor} focusTitle={focusId === note.id} />
+                register={registerEditor} focusTitle={focusId === note.id}
+                workspaceId={workspaceId} openLinkedNote={openReferenceNote} openReferenceNote={openReferenceNote} notify={notify} jump={jump} />
             : <EmptyNote groupTitle={currentGroup?.title || ''} canCreate={!!workspace} create={workspace ? createNote : newLibrary} />}
           {workspace && <AiPane key={workspace.library.id} visible={showAi} libraryId={workspace.library.id} note={note} group={currentGroup} account={account}
             beforeSend={flush} onConnect={() => showSettings('chat')} onLogin={launchLogin} onClose={() => setAiOpen(false)}
@@ -393,8 +421,10 @@ export function App() {
         </div>}
 
       {dialog?.kind === 'search' && workspace && <SearchDialog libraryId={workspace.library.id} groupId={groupId} onDismiss={dismiss} onOpen={result => openNote(result.id, result.groupId)} />}
+      {dialog?.kind === 'sources' && workspaceId && <SourceCatalog workspaceId={workspaceId} onClose={dismiss} onOpenNote={openReferenceNote} />}
+      {dialog?.kind === 'backlinks' && note && <BacklinksDialog noteId={note.id} onClose={dismiss} onOpen={openReferenceNote} />}
       {dialog?.kind === 'settings' && <Settings startTab={dialog.startTab} account={account} accountError={accountError}
-        refresh={refreshAccount} login={runLogin} dismiss={dismiss} backup={backup} restore={restore} libraryTitle={workspace?.library.title || ''} notify={notify} />}
+        refresh={refreshAccount} login={runLogin} dismiss={dismiss} backup={backup} restore={restore} libraryTitle={workspace?.library.title || ''} notify={notify} beforeStorage={beforeStorage} />}
       {dialog?.kind === 'name' && <NameDialog params={dialog.params} save={title => saveName(dialog.params, title)} dismiss={dismiss} />}
       {dialog?.kind === 'group' && workspace && <Modal title={dialog.group.title} onDismiss={dismiss}>
         <div className="dialog-body dialog-menu">
@@ -412,6 +442,8 @@ export function App() {
       </Modal>}
       {dialog?.kind === 'note' && note && workspace && <Modal title="笔记选项" onDismiss={dismiss}>
         <div className="dialog-body dialog-menu">
+          <button onClick={() => { dismiss(); editor.current?.write() }}><FileOutput size={17} />复制或导出到 Word</button>
+          <button onClick={() => setDialog({ kind: 'backlinks' })}><Link2 size={16} />查看引用关系</button>
           <button onClick={() => { dismiss(); setReading(false); requestAnimationFrame(() => editor.current?.focusTitle()) }}><Pencil size={16} />重命名笔记</button>
           <button onClick={() => void run(async () => {
             const next = await call('note:pin', { noteId: note.id, pinned: !note.pinned })

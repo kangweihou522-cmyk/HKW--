@@ -32,6 +32,7 @@ export interface NoteSummary extends NoteMeta {
 export interface Note extends NoteMeta {
   body: JSONContent
   contentText: string
+  position: NotePosition | null
 }
 
 export interface Workspace {
@@ -60,6 +61,9 @@ export interface Account {
   connecting: boolean
   planEnabled: boolean
   inferenceVerified: boolean
+  modelsReady: boolean
+  webVerified: boolean
+  diagnostic: ChatGptDiagnostic | null
   selectedModel: string | null
   selectedId: string | null
   error: string
@@ -119,7 +123,7 @@ export interface Ask {
 type LibraryRef = { libraryId: string }
 type NoteRef = { noteId: string }
 export interface Commands {
-  bootstrap: [undefined, { libraries: Library[]; workspace: Workspace | null; selection: Selection | null }]
+  bootstrap: [undefined, { libraries: Library[]; workspace: Workspace | null; selection: Selection | null; workspaceId: string }]
   workspace: [LibraryRef, Workspace]
   'library:create': [{ title: string }, Library]
   'library:rename': [LibraryRef & { title: string }, Library]
@@ -146,6 +150,7 @@ export interface Commands {
   'ai:models': [undefined, Model[]]
   'ai:model': [{ model: string }, { model: string }]
   'ai:test': [undefined, { text: string }]
+  'ai:test-web': [undefined, { text: string }]
   'ai:sessions': [LibraryRef, Session[]]
   'ai:conversation': [LibraryRef & { sessionId: string }, { session: Session; turns: Turn[] }]
   'ai:ask': [Ask & { requestId: string }, { session: Session; turn: Turn }]
@@ -153,8 +158,116 @@ export interface Commands {
   'ai:web-handoff': [Ask, void]
   'clipboard:write': [{ text: string }, void]
   'link:open': [{ url: string }, void]
-  'data:location': [undefined, string]
+  'data:location': [undefined, DataLocation]
   'data:open': [undefined, void]
   'data:backup': [LibraryRef, boolean]
   'data:restore': [undefined, Workspace | null]
+  'workspace:new': [undefined, boolean]
+  'workspace:move': [undefined, boolean]
+  'workspace:open': [undefined, boolean]
+  'workspace:pack': [undefined, boolean]
+  'workspace:restore': [undefined, boolean]
+  'note:position': [{ id: string; position: NotePosition }, void]
+  'note:targets': [{ query: string }, NoteTarget[]]
+  'note:backlinks': [{ id: string }, LinkedNote[]]
+  'asset:choose': [{ kind: 'image' | 'pdf' }, string | null]
+  'asset:image-bytes': [{ bytes: Uint8Array }, string]
+  'asset:copy-image': [{ id: string }, void]
+  'asset:open-pdf': [{ id: string }, void]
+  'source:list': [{ query: string }, Source[]]
+  'source:get': [{ id: string }, Source]
+  'source:save': [{ id?: string; source: SourceFields }, { item: Source; duplicate: boolean }]
+  'source:lookup-doi': [{ value: string }, Partial<SourceFields>]
+  'source:import': [{ withPdfs: boolean }, { imported: number; duplicates: number; attached: number; copied: number; missing: number; linked: number } | null]
+  'source:export': [{ id?: string }, boolean]
+  'source:backlinks': [{ id: string }, LinkedNote[]]
+  'endnote:bind': [undefined, { name: string; count: number } | null]
+  'writing:inspect': [{ body: JSONContent }, WritingInspection]
+  'writing:output': [{ body: JSONContent; name: string; mode: 'endnote' | 'plain'; format: 'clipboard' | 'docx' | 'ris' }, boolean]
+
+}
+
+export interface NotePosition {
+  top: number
+  anchor: string | null
+  offset: number
+  reading: boolean
+}
+
+export interface Citation {
+  refId: string
+  label: string
+  pdfId: string | null
+  pageIndex: number | null
+  pageLabel: string
+  locator: string
+  excerpt: string
+}
+
+export interface SourceFields {
+  kind: string
+  title: string
+  authors: string[]
+  year: string
+  publication: string
+  volume: string
+  issue: string
+  pages: string
+  doi: string
+  url: string
+  pdfId: string | null
+}
+
+export interface Source extends SourceFields {
+  id: string
+}
+
+export interface LinkedNote {
+  id: string
+  title: string
+  libraryId: string
+  groupId: string | null
+}
+
+export interface NoteTarget {
+  id: string
+  title: string
+  libraryId: string
+  libraryTitle: string
+}
+
+export interface NoteLink {
+  noteId: string
+  anchor: string | null
+  label: string
+}
+
+export interface Figure {
+  assetId: string
+  caption: string
+  width: number
+  citation: Citation | null
+}
+
+export interface DataLocation {
+  location: string
+  ready: boolean
+  error: string
+}
+
+export interface WritingInspection {
+  target: string
+  unmatched: string[]
+  count: number
+}
+
+export interface ChatGptDiagnostic {
+  step: string
+  stage: string
+  status: number | null
+  code: string
+  param: string
+  requestId: string
+  message: string
+  at: number
 }

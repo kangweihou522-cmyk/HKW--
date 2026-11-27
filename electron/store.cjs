@@ -1,8 +1,11 @@
 const { DatabaseSync } = require('node:sqlite');
 const { randomUUID } = require('node:crypto');
-const { blankDocument, cleanDocument, documentText } = require('./document.cjs');
+const { blankDocument, cleanDocument, documentText, visitDocument, recordId } = require('./document.cjs');
 const { findNotes, matchingExcerpt } = require('./search.cjs');
 const { seed } = require('./sample.cjs');
+const { cleanSource, matchingSource, normalizeDoi } = require('./references.cjs');
+
+const schemaVersion = 2;
 
 const schema = `
   CREATE TABLE libraries (
@@ -34,6 +37,13 @@ const schema = `
   CREATE INDEX turns_session ON turns(session_id);
 `;
 
+const sourcesSchema = `
+  CREATE TABLE sources (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, data TEXT NOT NULL, updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX sources_title ON sources(title);
+`;
+
 const noteColumns = `id, library_id AS libraryId, group_id AS groupId, title, body_text AS contentText,
   created_at AS createdAt, updated_at AS updatedAt, trash_at AS trashAt, pinned, revision`;
 const noteSummaryColumns = `id, library_id AS libraryId, group_id AS groupId, title, substr(body_text, 1, 150) AS excerpt,
@@ -63,16 +73,31 @@ function decodeTurn(row) {
 }
 
 class KnowledgeStore {
-  constructor(filename, { examples = true } = {}) {
-    this.db = new DatabaseSync(filename);
-    this.db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
-    const { user_version: version } = this.db.prepare('PRAGMA user_version').get();
-    if (version > 1) throw new Error('知识库由较新版本建立，请用相同或更新的知页打开。');
-    if (!version) this.transaction(() => {
-      this.db.exec(schema);
-      if (examples) seed(this);
-      this.db.exec('PRAGMA user_version = 1');
-    });
+  constructor(filename, { examples = true, readonly = false } = {}) {
+    this.db = new DatabaseSync(filename, { readOnly: readonly, allowExtension: false });
+    try {
+      const { user_version: version } = this.db.prepare('PRAGMA user_version').get();
+      if (version > schemaVersion || readonly && version !== schemaVersion) throw new Error('请使用适合此数据库版本的知页。');
+      if (readonly) return;
+      this.db.exec('PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
+      if (version < schemaVersion) this.transaction(() => {
+        if (!version) this.db.exec(schema);
+        this.db.exec(sourcesSchema);
+        if (!version && examples) seed(this);
+        if (version === 1) {
+          const update = this.db.prepare('UPDATE notes SET body = ? WHERE id = ?');
+          for (const item of this.db.prepare('SELECT id, body FROM notes').iterate()) {
+            // Keep note IDs, timestamps, pin state and revision unchanged on upgrade.
+            const body = cleanDocument(JSON.parse(item.body));
+            update.run(JSON.stringify(body), item.id);
+          }
+        }
+        this.db.exec(`PRAGMA user_version = ${schemaVersion}`);
+      });
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   transaction(task) {
@@ -168,7 +193,7 @@ class KnowledgeStore {
   note(id, { includeTrash = false } = {}) {
     const row = this.db.prepare(`SELECT ${noteColumns}, body FROM notes WHERE id = ? AND (trash_at IS NULL OR ? = 1)`).get(id, includeTrash ? 1 : 0);
     if (!row) throw new Error('这篇笔记不存在或已移至回收站。');
-    return { ...summary(row), body: JSON.parse(row.body) };
+    return { ...summary(row), body: JSON.parse(row.body), position: this.getPreference(`position:${id}`) };
   }
 
   noteSummary(id) {
@@ -180,15 +205,26 @@ class KnowledgeStore {
     if (groupId !== null) this.group(groupId, libraryId);
     const id = randomUUID();
     const now = Date.now();
-    const cleaned = cleanDocument(body);
+    const cleaned = this.noteBody(body);
     this.db.prepare(`INSERT INTO notes
       (id, library_id, group_id, title, body, body_text, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, libraryId, groupId, titleOf(title, '未命名笔记'), JSON.stringify(cleaned), documentText(cleaned), now, now);
     return this.note(id);
   }
 
-  saveNote({ id, title, body, revision }) {
+  noteBody(body) {
     const cleaned = cleanDocument(body);
+    const references = new Set();
+    visitDocument(cleaned, node => {
+      if (node.type === 'citation') references.add(node.attrs.refId);
+      if (node.type === 'figure' && node.attrs.citation) references.add(node.attrs.citation.refId);
+    });
+    for (const id of references) this.source(id);
+    return cleaned;
+  }
+
+  saveNote({ id, title, body, revision }) {
+    const cleaned = this.noteBody(body);
     const updated = this.db.prepare(`UPDATE notes SET title = ?, body = ?, body_text = ?, updated_at = ?, revision = revision + 1
       WHERE id = ? AND revision = ? AND trash_at IS NULL`)
       .run(titleOf(title, '未命名笔记'), JSON.stringify(cleaned), documentText(cleaned), Date.now(), id, revision);
@@ -298,14 +334,104 @@ class KnowledgeStore {
     });
   }
 
-  exportLibrary(libraryId) {
-    return {
-      format: 'zhiye-notebook', version: 1,
-      library: this.library(libraryId), groups: this.groups(libraryId),
-      notes: this.db.prepare('SELECT id FROM notes WHERE library_id = ? ORDER BY rowid').all(libraryId)
-        .map(({ id }) => this.note(id, { includeTrash: true }))
-        .map(({ id, title, groupId, body, pinned, createdAt, updatedAt, trashAt }) => ({ id, title, groupId, body, pinned, createdAt, updatedAt, trashAt })),
+  sources(query = '', limit = 80) {
+    const term = typeof query === 'string' ? query.trim().slice(0, 300) : '';
+    const canonical = normalizeDoi(term);
+    return this.db.prepare(`SELECT id, data FROM sources
+      WHERE ? = '' OR instr(lower(title), lower(?)) > 0 OR instr(lower(data), lower(?)) > 0 OR (? != '' AND json_extract(data, '$.doi') = ?)
+      ORDER BY updated_at DESC, title LIMIT ?`).all(term, term, term, canonical, canonical, limit)
+      .map(item => ({ id: item.id, ...JSON.parse(item.data) }));
+  }
+
+  source(id) {
+    const row = this.db.prepare('SELECT data FROM sources WHERE id = ?').get(id);
+    if (!row) throw new Error('文献条目不存在。');
+    return { id, ...JSON.parse(row.data) };
+  }
+
+  saveSource(input, id = null, candidates) {
+    const source = cleanSource(input);
+    if (id) this.source(id);
+    else {
+      const found = matchingSource(source, candidates ?? this.sources('', -1));
+      if (found) return { item: found, duplicate: true };
+      id = randomUUID();
+    }
+    this.db.prepare(`INSERT INTO sources VALUES (?, ?, ?, ?) ON CONFLICT(id)
+      DO UPDATE SET title = excluded.title, data = excluded.data, updated_at = excluded.updated_at`)
+      .run(id, source.title, JSON.stringify(source), Date.now());
+    return { item: { id, ...source }, duplicate: false };
+  }
+
+  importSources(records) {
+    return this.transaction(() => {
+      const candidates = this.sources('', -1);
+      let imported = 0;
+      let attached = 0;
+      for (const input of records) {
+        const result = this.saveSource(input, null, candidates);
+        if (!result.duplicate) {
+          candidates.push(result.item);
+          imported++;
+        } else if (input.pdfId && !result.item.pdfId) {
+          const updated = this.saveSource({ ...result.item, pdfId: input.pdfId }, result.item.id);
+          Object.assign(result.item, updated.item);
+          attached++;
+        }
+      }
+      return { imported, duplicates: records.length - imported, attached };
+    });
+  }
+
+  backlinks(id, kind) {
+    const field = kind === 'source' ? 'refId' : 'noteId';
+    const statement = this.db.prepare(`SELECT id, title, library_id AS libraryId, group_id AS groupId
+      FROM notes WHERE trash_at IS NULL AND EXISTS (
+        SELECT 1 FROM json_tree(notes.body) WHERE type = 'text' AND key = ? AND atom = ?
+      ) ORDER BY updated_at DESC LIMIT 150`);
+    return statement.all(field, id);
+  }
+
+  noteTargets(query) {
+    const term = String(query ?? '').trim().slice(0, 300);
+    return this.db.prepare(`SELECT notes.id, notes.title, notes.library_id AS libraryId, libraries.title AS libraryTitle
+      FROM notes JOIN libraries ON libraries.id = notes.library_id WHERE trash_at IS NULL
+      AND (? = '' OR instr(lower(notes.title), lower(?)) > 0) ORDER BY notes.updated_at DESC LIMIT 80`).all(term, term);
+  }
+
+  assetIds() {
+    const files = new Set();
+    for (const row of this.db.prepare('SELECT body FROM notes').iterate()) {
+      visitDocument(JSON.parse(row.body), node => {
+        const cite = node.type === 'citation' ? node.attrs : node.type === 'figure' ? node.attrs.citation : null;
+        if (node.type === 'figure') files.add(node.attrs.assetId);
+        if (cite?.pdfId) files.add(cite.pdfId);
+      });
+    }
+    for (const row of this.db.prepare("SELECT json_extract(data, '$.pdfId') AS asset FROM sources").iterate()) {
+      if (row.asset) files.add(row.asset);
+    }
+    return files;
+  }
+
+  setNotePosition(id, input) {
+    if (!recordId(id)) return;
+    const position = {
+      top: Math.min(10000000, Math.max(0, Number(input.top) || 0)),
+      anchor: recordId(input.anchor), offset: Math.min(50000, Math.max(-1000, Number(input.offset) || 0)),
+      reading: input.reading === true,
     };
+    this.setPreference(`position:${id}`, position);
+  }
+
+  exportLibrary(libraryId) {
+    const notes = this.db.prepare('SELECT id FROM notes WHERE library_id = ? ORDER BY rowid').all(libraryId)
+      .map(({ id }) => this.note(id, { includeTrash: true }))
+      .map(({ id, title, groupId, body, pinned, createdAt, updatedAt, trashAt }) => ({ id, title, groupId, body, pinned, createdAt, updatedAt, trashAt }));
+    for (const note of notes) visitDocument(note.body, node => {
+      if (['figure', 'citation', 'noteLink'].includes(node.type)) throw new Error('此知识库包含图片、引文或笔记链接，请使用「打包迁移」保留它们。');
+    });
+    return { format: 'zhiye-notebook', version: 1, library: this.library(libraryId), groups: this.groups(libraryId), notes };
   }
 
   importLibrary(backup) {
@@ -349,4 +475,4 @@ class KnowledgeStore {
   }
 }
 
-module.exports = { KnowledgeStore, titleOf };
+module.exports = { KnowledgeStore, titleOf, schemaVersion };

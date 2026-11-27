@@ -1,6 +1,6 @@
 {
   "name": "zhiye",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "知页 · 支持 ChatGPT 的本地个人知识库",
   "author": "Zhiye contributors",
@@ -15,36 +15,56 @@
     "package:windows": "npm run build && electron-builder --win zip --x64 --publish never"
   },
   "dependencies": {
+    "@xmldom/xmldom": "^0.9.12",
+    "docx": "^9.16.1",
+    "yauzl": "^3.4.0",
+    "yazl": "^3.3.1"
+  },
+  "devDependencies": {
+    "@tiptap/core": "^3.35.0",
+    "@tiptap/extension-heading": "^3.35.0",
     "@tiptap/extension-highlight": "^3.35.0",
     "@tiptap/extension-placeholder": "^3.35.0",
     "@tiptap/extension-table": "^3.35.0",
     "@tiptap/extension-task-item": "^3.35.0",
     "@tiptap/extension-task-list": "^3.35.0",
     "@tiptap/markdown": "^3.35.0",
+    "@tiptap/pm": "^3.35.0",
     "@tiptap/react": "^3.35.0",
     "@tiptap/starter-kit": "^3.35.0",
-    "lucide-react": "^1.82.0",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0",
-    "react-markdown": "^10.1.0",
-    "remark-gfm": "^4.0.1"
-  },
-  "devDependencies": {
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^6.3.0",
     "electron": "45.5.0",
     "electron-builder": "^26.18.0",
+    "lucide-react": "^1.82.0",
+    "pdfjs-dist": "^6.5.438",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
     "typescript": "^5.9.3",
     "vite": "^8.4.0"
   },
   "build": {
     "appId": "com.zhiye.notebook",
     "productName": "Zhiye",
-    "directories": { "output": "release" },
+    "directories": {
+      "output": "release"
+    },
     "artifactName": "${productName}-${version}-windows-${arch}.${ext}",
-    "files": [ "dist/**/*", "electron/**/*", "build/icon.png", "LICENSE", "NOTICE.md", "!node_modules/**/*" ],
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "build/icon.png",
+      "LICENSE",
+      "NOTICE.md"
+    ],
     "npmRebuild": false,
-    "win": { "target": "zip", "icon": "build/icon.ico", "signExecutable": false }
+    "win": {
+      "target": "zip",
+      "icon": "build/icon.ico",
+      "signExecutable": false
+    }
   }
 }

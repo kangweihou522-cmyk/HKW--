@@ -3,16 +3,21 @@ import type { CSSProperties } from 'react'
 import { EditorContent, useEditor, useEditorState } from '@tiptap/react'
 import type { Editor, JSONContent } from '@tiptap/react'
 import {
-  AlignLeft, ArrowLeft, Bold, BookOpen, CalendarDays, ChevronRight, CircleCheck, ClipboardList,
+  AlignLeft, ArrowLeft, Bold, BookOpen, BookMarked, CalendarDays, ChevronRight, CircleCheck, ClipboardList,
   Ellipsis, FilePlus2, Folder, Highlighter, Italic, Link2, List, ListChecks, ListOrdered, LoaderCircle,
-  Minus, PenLine, Plus, Quote, Redo2, Table2, Undo2,
+  ImagePlus, Minus, PenLine, Plus, Quote, Redo2, Table2, Undo2,
 } from 'lucide-react'
 import { call, errorMessage, longDate } from './api'
-import { editorExtensions, markdownDocument, safeLink } from './editorKit'
+import { extensionsForWorkspace, markdownDocument, safeLink } from './editorKit'
 import { IconButton, Modal } from './ui'
-import type { Group, Note } from './types'
+import type { Citation, Group, LinkedNote, Note, NoteLink, NotePosition } from './types'
+import { DocumentActions } from './documentNodes'
+import { CitationDetails, SourceCatalog } from './Sources'
+import { LinkNotesDialog, WritingDialog } from './Writing'
+import { InsertTable, TableActions } from './TableTools'
+import { TextSelection } from '@tiptap/pm/state'
 
-export type EditorHandle = { append: (markdown: string) => boolean; focusTitle: () => void }
+export type EditorHandle = { append: (markdown: string) => boolean; focusTitle: () => void; savePosition: () => Promise<void>; write: () => void }
 type NotePaneProps = {
   note: Note
   libraryTitle: string
@@ -31,13 +36,18 @@ type NotePaneProps = {
   onGroup: (id: string | null) => void
   register: (handle: EditorHandle | null) => void
   focusTitle: boolean
+  workspaceId: string
+  openLinkedNote: (link: NoteLink) => void
+  openReferenceNote: (target: LinkedNote) => void
+  notify: (message: string, error?: boolean) => void
+  jump: { anchor: string | null; request: number } | null
 }
 
-function Toolbar({ editor }: { editor: Editor | null }) {
+function Toolbar({ editor, addImage, addCitation, addNoteLink }: { editor: Editor | null; addImage: () => void; addCitation: () => void; addNoteLink: () => void }) {
   const [linkDialog, setLinkDialog] = useState(false)
   const [linkText, setLinkText] = useState('')
   const [linkError, setLinkError] = useState('')
-  const [tableMenu, setTableMenu] = useState(false)
+  const [insertTable, setInsertTable] = useState(false)
   const state = useEditorState({
     editor,
     selector: ({ editor: current }) => ({
@@ -46,6 +56,7 @@ function Toolbar({ editor }: { editor: Editor | null }) {
       bullet: current?.isActive('bulletList'), ordered: current?.isActive('orderedList'), task: current?.isActive('taskList'),
       quote: current?.isActive('blockquote'), link: current?.isActive('link'), table: current?.isActive('table'),
       undo: current?.can().undo(), redo: current?.can().redo(),
+      merge: current?.can().mergeCells(), split: current?.can().splitCell(),
     }),
   })
   if (!editor || !state) return <div className="editor-toolbar" />
@@ -61,7 +72,7 @@ function Toolbar({ editor }: { editor: Editor | null }) {
     setLinkDialog(false)
   }
 
-  return (
+  return (<>
     <div className="editor-toolbar" role="toolbar" aria-label="文本格式">
       <select
         className="paragraph-select" aria-label="段落样式" value={state.heading}
@@ -82,19 +93,11 @@ function Toolbar({ editor }: { editor: Editor | null }) {
       <IconButton label="编号列表" aria-pressed={!!state.ordered} onClick={() => editor.chain().focus().toggleOrderedList().run()}><ListOrdered size={17} /></IconButton>
       <IconButton label="待办清单" aria-pressed={!!state.task} onClick={() => editor.chain().focus().toggleTaskList().run()}><ListChecks size={17} /></IconButton>
       <IconButton label="引用" aria-pressed={!!state.quote} onClick={() => editor.chain().focus().toggleBlockquote().run()}><Quote size={16} /></IconButton>
-      <div className="popover-anchor">
-        <IconButton label="表格" aria-pressed={!!state.table} aria-expanded={tableMenu} onClick={() => {
-          if (!state.table) editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
-          else setTableMenu(!tableMenu)
-        }}><Table2 size={16} /></IconButton>
-        {tableMenu && <div className="popover toolbar-popover">
-          <button onClick={() => { editor.chain().focus().addRowAfter().run(); setTableMenu(false) }}>在下方插入行</button>
-          <button onClick={() => { editor.chain().focus().addColumnAfter().run(); setTableMenu(false) }}>在右侧插入列</button>
-          <button onClick={() => { editor.chain().focus().deleteRow().run(); setTableMenu(false) }}>删除当前行</button>
-          <button onClick={() => { editor.chain().focus().deleteColumn().run(); setTableMenu(false) }}>删除当前列</button>
-          <button className="danger-text" onClick={() => { editor.chain().focus().deleteTable().run(); setTableMenu(false) }}>删除表格</button>
-        </div>}
-      </div>
+      <IconButton label="插入表格" disabled={!!state.table} onClick={() => setInsertTable(true)}><Table2 size={17} /></IconButton>
+      <IconButton label="插入图片" onMouseDown={event => event.preventDefault()} onClick={addImage}><ImagePlus size={17} /></IconButton>
+      <button type="button" className="editor-action" onMouseDown={event => event.preventDefault()} onClick={addCitation}><BookMarked size={16} />插入引文</button>
+      <IconButton label="链接到笔记" onMouseDown={event => event.preventDefault()} onClick={addNoteLink}><Link2 size={16} /></IconButton>
+      {insertTable && <InsertTable editor={editor} close={() => setInsertTable(false)} />}
       <span className="tool-separator" />
       <IconButton label="撤销" disabled={!state.undo} onClick={() => editor.chain().focus().undo().run()}><Undo2 size={17} /></IconButton>
       <IconButton label="重做" disabled={!state.redo} onClick={() => editor.chain().focus().redo().run()}><Redo2 size={17} /></IconButton>
@@ -109,7 +112,8 @@ function Toolbar({ editor }: { editor: Editor | null }) {
         </form>
       </Modal>}
     </div>
-  )
+    {state.table && <TableActions editor={editor} />}
+  </>)
 }
 
 function headings(body: JSONContent) {
@@ -119,15 +123,26 @@ function headings(body: JSONContent) {
 }
 
 export function NotePane(props: NotePaneProps) {
-  const { note, libraryTitle, path, reading, setReading, readerSize, setReaderSize, status, saveError, save, onTitle, onBody, onError, onOptions, onGroup, register, focusTitle } = props
+  const { note, libraryTitle, path, reading, setReading, readerSize, setReaderSize, status, saveError, save, onTitle, onBody, onError, onOptions, onGroup, register, focusTitle, workspaceId, openLinkedNote, openReferenceNote, notify, jump } = props
   const scroll = useRef<HTMLDivElement>(null)
   const title = useRef<HTMLInputElement>(null)
   const [progress, setProgress] = useState(0)
   const [activeHeading, setActiveHeading] = useState<number | null>(null)
-  const handlers = useRef({ onBody, onError })
-  handlers.current = { onBody, onError }
+  const [picker, setPicker] = useState<{ accept: (cite: Citation) => void; initial?: Citation | null } | null>(null)
+  const [citation, setCitation] = useState<{ value: Citation; replace?: (update: Citation) => void } | null>(null)
+  const [linkTarget, setLinkTarget] = useState<{ position: number; label: string } | null>(null)
+  const [writing, setWriting] = useState<{ body: JSONContent; selection: boolean } | null>(null)
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
+  const readingTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const initialPosition = useRef(note.position)
+  const restoredPosition = useRef(false)
+  const handlers = useRef({
+    onBody, onError, insertImages: (_files: File[], _pos?: number) => {},
+  })
+  handlers.current.onBody = onBody
+  handlers.current.onError = onError
   const editor = useEditor({
-    extensions: editorExtensions,
+    extensions: extensionsForWorkspace(workspaceId),
     content: note.body,
     editable: !reading,
     editorProps: {
@@ -140,16 +155,103 @@ export function NotePane(props: NotePaneProps) {
         if (url && (!view.editable || event.ctrlKey || event.metaKey)) void call('link:open', { url }).catch(error => handlers.current.onError(errorMessage(error)))
         return true
       },
+      handlePaste: (view, event, slice) => {
+        if (!view.editable) return false
+        const files = Array.from(event.clipboardData?.files || []).filter(file => file.type.startsWith('image/'))
+        if (files.length) { handlers.current.insertImages(files, view.state.selection.from); return true }
+        if (slice.content.firstChild?.type.name === 'table' || /<table\b/i.test(event.clipboardData?.getData('text/html') || '')) return false
+        const tsv = event.clipboardData?.getData('text/plain')
+        if (!tsv?.includes('\t') || tsv.length > 160000) return false
+        const rows = tsv.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n').map(line => line.split('\t'))
+        if (rows.length > 300) return false
+        const width = Math.max(...rows.map(row => row.length))
+        if (width > 40 || width < 2) return false
+        const table = document.createElement('table')
+        for (const row of rows) {
+          const tr = table.insertRow()
+          for (let index = 0; index < width; index++) tr.insertCell().textContent = row[index] || ''
+        }
+        return view.pasteHTML(table.outerHTML)
+      },
+      handleDrop: (view, event, _slice, internal) => {
+        if (!view.editable || internal) return false
+        const files = Array.from(event.dataTransfer?.files || []).filter(file => file.type.startsWith('image/'))
+        if (!files.length) return false
+        handlers.current.insertImages(files, view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos)
+        return true
+      },
     },
     onUpdate: ({ editor: current }) => handlers.current.onBody(current.getJSON(), current.getText({ blockSeparator: '\n' })),
   })
 
+  function insertFigure(assetId: string, position: number) {
+    if (!editor || editor.isDestroyed || !editor.isEditable) return
+    if (!editor.chain().focus().insertContentAt(Math.min(position, editor.state.doc.content.size), { type: 'figure', attrs: { assetId } }).run()) {
+      onError('无法在当前光标位置插入图片。')
+    }
+  }
+
+  handlers.current.insertImages = (files, position) => {
+    if (!editor) return
+    void (async () => {
+      try {
+        const firstPosition = position ?? editor.state.selection.from
+        let index = 0
+        for (const file of files) {
+          if (editor.isDestroyed) break
+          if (file.size > 32 * 1024 * 1024) throw new Error('请选择不超过 32 MB 的图片。')
+          const id = await call('asset:image-bytes', { bytes: new Uint8Array(await file.arrayBuffer()) })
+          insertFigure(id, index++ === 0 ? firstPosition : editor.state.selection.from)
+        }
+      } catch (issue) { onError(errorMessage(issue)) }
+    })()
+  }
+
+  async function chooseImage() {
+    if (!editor) return
+    const position = editor.state.selection.from
+    try {
+      const id = await call('asset:choose', { kind: 'image' })
+      if (id) insertFigure(id, position)
+    } catch (issue) { onError(errorMessage(issue)) }
+  }
+
+  function insertCitation() {
+    if (!editor) return
+    const position = editor.state.selection.to
+    setPicker({ accept: cite => {
+      if (!editor.isDestroyed && !editor.chain().focus().insertContentAt(position, { type: 'citation', attrs: cite }).run()) {
+        onError('请将光标放在正文或表格文字内。')
+      }
+    } })
+  }
+
+  function openWriting() {
+    if (!editor || editor.isDestroyed) return
+    const selected = editor.isEditable && !editor.state.selection.empty
+    const body = selected ? { type: 'doc', content: editor.state.selection.content().content.toJSON() || [] } : editor.getJSON()
+    setWriting({ body, selection: selected })
+  }
+
+  async function savePosition() {
+    clearTimeout(readingTimer.current)
+    const holder = scroll.current
+    if (!holder || !restoredPosition.current) return
+    const top = holder.getBoundingClientRect().top
+    const headers = Array.from(holder.querySelectorAll<HTMLElement>('.note-prose > [data-note-anchor]'))
+    const last = headers.findLast(item => item.getBoundingClientRect().top <= top + 30)
+    const position: NotePosition = {
+      top: holder.scrollTop, anchor: last?.dataset.noteAnchor || null,
+      offset: last ? top - last.getBoundingClientRect().top : 0, reading,
+    }
+    await call('note:position', { id: note.id, position })
+  }
+
+  const latest = useRef({ savePosition, openWriting })
+  latest.current = { savePosition, openWriting }
   useEffect(() => { editor?.setEditable(!reading, false) }, [editor, reading])
   useEffect(() => {
-    if (focusTitle) {
-      title.current?.focus()
-      title.current?.select()
-    }
+    if (focusTitle) { title.current?.focus(); title.current?.select() }
   }, [focusTitle])
   useEffect(() => {
     register(editor ? {
@@ -158,9 +260,45 @@ export function NotePane(props: NotePaneProps) {
         return !!content.length && editor.commands.insertContentAt(editor.state.doc.content.size, content)
       },
       focusTitle: () => { title.current?.focus(); title.current?.select() },
+      savePosition: () => latest.current.savePosition(), write: () => latest.current.openWriting(),
     } : null)
-    return () => register(null)
+    return () => { clearTimeout(readingTimer.current); register(null) }
   }, [editor, register])
+
+  useEffect(() => {
+    if (!editor || restoredPosition.current) return
+    const frame = requestAnimationFrame(() => {
+      const holder = scroll.current
+      const position = initialPosition.current
+      if (holder && position && !focusTitle) {
+        const chapter = position.anchor && holder.querySelector<HTMLElement>(`[data-note-anchor="${CSS.escape(position.anchor)}"]`)
+        holder.scrollTop = chapter ? holder.scrollTop + chapter.getBoundingClientRect().top - holder.getBoundingClientRect().top + position.offset : position.top
+      }
+      restoredPosition.current = true
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [editor, focusTitle])
+
+  useEffect(() => {
+    if (!editor || !jump) return
+    const frame = requestAnimationFrame(() => {
+      const holder = scroll.current
+      if (!holder) return
+      const chapter = jump.anchor && holder.querySelector<HTMLElement>(`[data-note-anchor="${CSS.escape(jump.anchor)}"]`)
+      holder.scrollTop = chapter ? holder.scrollTop + chapter.getBoundingClientRect().top - holder.getBoundingClientRect().top - 18 : 0
+      if (jump.anchor && !chapter) onError('这篇笔记的原章节已不存在，已打开笔记首页。')
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [editor, jump])
+
+  useEffect(() => {
+    if (!contextMenu) return
+    const dismiss = (event: MouseEvent) => { if (!(event.target as Element).closest('.table-context-menu')) setContextMenu(null) }
+    const esc = (event: KeyboardEvent) => { if (event.key === 'Escape') setContextMenu(null) }
+    window.addEventListener('pointerdown', dismiss)
+    window.addEventListener('keydown', esc)
+    return () => { window.removeEventListener('pointerdown', dismiss); window.removeEventListener('keydown', esc) }
+  }, [contextMenu])
 
   const toc = reading ? headings(note.body) : []
   const updateProgress = () => {
@@ -200,8 +338,17 @@ export function NotePane(props: NotePaneProps) {
           <IconButton label="笔记选项" onClick={onOptions}><Ellipsis size={21} /></IconButton>
         </div>
       </div>
-      {reading ? <div className="reading-bar"><span style={{ width: `${progress}%` }} /></div> : <Toolbar editor={editor} />}
-      <div className="note-scroll" ref={scroll} onScroll={reading ? updateProgress : undefined}>
+      {reading ? <div className="reading-bar"><span style={{ width: `${progress}%` }} /></div> : <Toolbar editor={editor}
+        addImage={() => void chooseImage()} addCitation={insertCitation} addNoteLink={() => {
+          if (!editor) return
+          const { from, to } = editor.state.selection
+          setLinkTarget({ position: to, label: editor.state.doc.textBetween(from, to, ' ').slice(0, 240) })
+        }} />}
+      <div className="note-scroll" ref={scroll} onScroll={() => {
+        if (reading) updateProgress()
+        clearTimeout(readingTimer.current)
+        readingTimer.current = setTimeout(() => void latest.current.savePosition().catch(() => {}), 260)
+      }}>
         <div className="reading-layout">
           <article className="document" style={{ '--reader-font': `${readerSize}px` } as CSSProperties}>
             {reading
@@ -212,7 +359,20 @@ export function NotePane(props: NotePaneProps) {
               <span title="最后修改"><CalendarDays size={14} />{longDate(note.updatedAt)}</span>
               <span><Folder size={14} />{path.at(-1)?.title || '未分组'}</span>
             </div>
-            <EditorContent editor={editor} className="editable-document" />
+            <DocumentActions.Provider value={{
+              workspaceId, reading, openNote: openLinkedNote, notify,
+              openCitation: (value, replace) => { void save(); setCitation({ value, replace }) },
+              pickCitation: (accept, initial) => setPicker({ accept, initial }),
+            }}>
+              <EditorContent editor={editor} className="editable-document" onContextMenu={event => {
+                if (!editor || reading || !(event.target as HTMLElement).closest('td,th')) return
+                const point = editor.view.posAtCoords({ left: event.clientX, top: event.clientY })
+                if (!point) return
+                event.preventDefault()
+                if (!editor.can().mergeCells()) editor.view.dispatch(editor.state.tr.setSelection(TextSelection.near(editor.state.doc.resolve(point.pos))))
+                setContextMenu({ x: Math.min(event.clientX, window.innerWidth - 180), y: Math.min(event.clientY, window.innerHeight - 386) })
+              }} />
+            </DocumentActions.Provider>
           </article>
           {reading && <aside className="reading-tools" aria-label="阅读目录">
             <div className="reading-tools-head"><AlignLeft size={16} /><strong>本页目录</strong></div>
@@ -227,6 +387,20 @@ export function NotePane(props: NotePaneProps) {
           : <span role="status">{status === 'saved' ? <CircleCheck size={14} /> : <LoaderCircle size={14} className={status === 'saving' ? 'spin' : ''} />}{status === 'saved' ? '已保存到本机' : '正在保存'}</span>}
         <span><ClipboardList size={14} />{chars} 字{reading && ` · 阅读进度 ${progress}%`}</span>
       </footer>
+      {contextMenu && editor && <div className="table-context-menu popover" style={{ left: contextMenu.x, top: Math.max(8, contextMenu.y) }}><TableActions editor={editor} context close={() => setContextMenu(null)} /></div>}
+      {picker && <SourceCatalog workspaceId={workspaceId} onClose={() => setPicker(null)} initial={picker.initial}
+        onOpenNote={openReferenceNote} onChoose={cite => { picker.accept(cite); setPicker(null) }} />}
+      {citation && <CitationDetails citation={citation.value} workspaceId={workspaceId} onClose={() => setCitation(null)}
+        onOpenNote={target => { setCitation(null); openReferenceNote(target) }}
+        onEdit={citation.replace ? () => {
+          setPicker({ accept: citation.replace!, initial: citation.value }); setCitation(null)
+        } : undefined} />}
+      {linkTarget && <LinkNotesDialog initialLabel={linkTarget.label} close={() => setLinkTarget(null)}
+        choose={link => {
+          if (!editor?.chain().focus().insertContentAt(linkTarget.position, { type: 'noteLink', attrs: link }).run()) onError('无法插入笔记链接。')
+          setLinkTarget(null)
+        }} />}
+      {writing && <WritingDialog body={writing.body} name={note.title} selection={writing.selection} close={() => setWriting(null)} />}
     </main>
   )
 }

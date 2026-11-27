@@ -1,4 +1,5 @@
 const https = require('node:https');
+const { responseError } = require('./chatGptDiagnostics.cjs');
 
 function request(url, { method = 'GET', headers = {}, body, signal, timeout = 120000, maxBytes = 4 * 1024 * 1024 } = {}) {
   return new Promise((resolve, reject) => {
@@ -6,7 +7,17 @@ function request(url, { method = 'GET', headers = {}, body, signal, timeout = 12
     if (address.protocol !== 'https:') return reject(new Error('远程服务必须使用 HTTPS。'));
     const req = https.request(address, { method, headers, signal, timeout, agent: new https.Agent({ proxyEnv: process.env }) }, res => {
       if (res.statusCode < 200 || res.statusCode >= 300) {
-        res.resume(); const error = new Error(`OpenAI 服务请求失败（HTTP ${res.statusCode}）。`); error.status = res.statusCode; reject(error); return;
+        const preview = [];
+        let remaining = 32 * 1024;
+        res.on('data', chunk => {
+          if (remaining <= 0) return;
+          const part = chunk.subarray(0, remaining);
+          preview.push(part);
+          remaining -= part.length;
+        });
+        res.once('end', () => reject(responseError(res.statusCode, res.headers, Buffer.concat(preview).toString('utf8'))));
+        res.once('error', () => reject(responseError(res.statusCode, res.headers, '')));
+        return;
       }
       // All callers use fixed official URLs; redirects never forward bearer credentials.
       res.pause();

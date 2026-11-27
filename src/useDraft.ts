@@ -6,7 +6,7 @@ import type { Note, NoteSummary } from './types'
 type SaveStatus = 'saved' | 'pending' | 'saving' | 'error'
 type Draft = { note: Note; change: number; saved: number }
 
-export function useDraft(onSaved: (note: NoteSummary) => void) {
+export function useDraft(onSaved: (note: NoteSummary) => void, beforeClose: () => Promise<void>) {
   const current = useRef<Draft | null>(null)
   const running = useRef<Promise<boolean> | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -72,8 +72,8 @@ export function useDraft(onSaved: (note: NoteSummary) => void) {
   }
 
   useEffect(() => window.zhiye.onClose(() => {
-    void flush().then(saved => window.zhiye.finishClose(saved))
-  }), [flush])
+    void beforeClose().catch(() => {}).then(flush).then(saved => window.zhiye.finishClose(saved))
+  }), [flush, beforeClose])
 
   useEffect(() => () => clearTimeout(timer.current), [])
   return { note, status, saveError, load, update, patchMetadata, flush }
