@@ -64,7 +64,11 @@ class WorkspaceAssets {
     if (!ext || ext === 'pdf') throw new Error('请选择 PNG、JPEG、WebP 或 GIF 图片。');
     await this.verifyDirectory(true);
     const id = `${createHash('sha256').update(bytes).digest('hex')}.${ext}`;
-    await atomicWrite(path.join(this.directory, id), bytes);
+    try { await this.locate(id, 'image'); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      await atomicWrite(path.join(this.directory, id), bytes);
+    }
     return id;
   }
 
@@ -94,7 +98,11 @@ class WorkspaceAssets {
       const { createWriteStream } = require('node:fs');
       await pipeline(handle.createReadStream({ start: 0, autoClose: false }), checks, createWriteStream(temp, { flags: 'wx', mode: 0o600 }));
       const id = `${hash.digest('hex')}.pdf`;
-      await fs.rename(temp, path.join(this.directory, id));
+      try { await this.locate(id, 'pdf'); }
+      catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        await fs.rename(temp, path.join(this.directory, id));
+      }
       return id;
     } finally {
       await handle.close();

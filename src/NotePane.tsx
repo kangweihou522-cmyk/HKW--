@@ -131,7 +131,7 @@ export function NotePane(props: NotePaneProps) {
   const [picker, setPicker] = useState<{ accept: (cite: Citation) => void; initial?: Citation | null } | null>(null)
   const [citation, setCitation] = useState<{ value: Citation; replace?: (update: Citation) => void } | null>(null)
   const [linkTarget, setLinkTarget] = useState<{ position: number; label: string } | null>(null)
-  const [writing, setWriting] = useState<{ body: JSONContent; selection: boolean } | null>(null)
+  const [writing, setWriting] = useState<{ fullNote: JSONContent; selected: JSONContent | null } | null>(null)
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
   const readingTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const initialPosition = useRef(note.position)
@@ -229,8 +229,8 @@ export function NotePane(props: NotePaneProps) {
   function openWriting() {
     if (!editor || editor.isDestroyed) return
     const selected = editor.isEditable && !editor.state.selection.empty
-    const body = selected ? { type: 'doc', content: editor.state.selection.content().content.toJSON() || [] } : editor.getJSON()
-    setWriting({ body, selection: selected })
+      ? { type: 'doc', content: editor.state.selection.content().content.toJSON() || [] } : null
+    setWriting({ fullNote: editor.getJSON(), selected })
   }
 
   async function savePosition() {
@@ -400,7 +400,7 @@ export function NotePane(props: NotePaneProps) {
           if (!editor?.chain().focus().insertContentAt(linkTarget.position, { type: 'noteLink', attrs: link }).run()) onError('无法插入笔记链接。')
           setLinkTarget(null)
         }} />}
-      {writing && <WritingDialog body={writing.body} name={note.title} selection={writing.selection} close={() => setWriting(null)} />}
+      {writing && <WritingDialog workspaceId={workspaceId} fullNote={writing.fullNote} selected={writing.selected} name={note.title} close={() => setWriting(null)} />}
     </main>
   )
 }

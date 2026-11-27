@@ -172,7 +172,7 @@ export interface Commands {
   'note:backlinks': [{ id: string }, LinkedNote[]]
   'asset:choose': [{ kind: 'image' | 'pdf' }, string | null]
   'asset:image-bytes': [{ bytes: Uint8Array }, string]
-  'asset:copy-image': [{ id: string }, void]
+  'asset:copy-image': [{ id: string; png?: Uint8Array }, void]
   'asset:open-pdf': [{ id: string }, void]
   'source:list': [{ query: string }, Source[]]
   'source:get': [{ id: string }, Source]
@@ -183,7 +183,7 @@ export interface Commands {
   'source:backlinks': [{ id: string }, LinkedNote[]]
   'endnote:bind': [undefined, { name: string; count: number } | null]
   'writing:inspect': [{ body: JSONContent }, WritingInspection]
-  'writing:output': [{ body: JSONContent; name: string; mode: 'endnote' | 'plain'; format: 'clipboard' | 'docx' | 'ris' }, boolean]
+  'writing:output': [{ body: JSONContent; name: string; mode: 'endnote' | 'plain'; format: 'clipboard' | 'docx' | 'ris'; pngImages?: Record<string, Uint8Array> }, boolean]
 
 }
 

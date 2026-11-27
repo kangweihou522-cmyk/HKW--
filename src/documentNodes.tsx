@@ -8,6 +8,7 @@ import { BookOpen, Copy, Link2, Pencil } from 'lucide-react'
 import { call, errorMessage } from './api'
 import { citationText } from './Sources'
 import { Modal } from './ui'
+import { assetUrl, imageAsPng, needsImageConversion } from './media'
 import type { Citation, Figure, NoteLink } from './types'
 
 type NodeActions = {
@@ -87,8 +88,15 @@ function FigureView({ node, updateAttributes }: NodeViewProps) {
   const [form, setForm] = useState(false)
   const [caption, setCaption] = useState(figure.caption)
   const [width, setWidth] = useState(figure.width)
+  async function copyImage() {
+    try {
+      const png = needsImageConversion(figure.assetId) ? await imageAsPng(actions.workspaceId, figure.assetId) : undefined
+      await call('asset:copy-image', { id: figure.assetId, png })
+      actions.notify('图片已复制。')
+    } catch (issue) { actions.notify(errorMessage(issue), true) }
+  }
   return <NodeViewWrapper as="figure" className="note-figure" contentEditable={false} style={{ width: `${figure.width}%` }}>
-    <img src={`zhiye-media://${actions.workspaceId}/${figure.assetId}`} alt={figure.caption || '笔记图片'} draggable={false} loading="lazy" />
+    <img src={assetUrl(actions.workspaceId, figure.assetId)} alt={figure.caption || '笔记图片'} draggable={false} loading="lazy" />
     <figcaption>
       {figure.caption && <span>{figure.caption}</span>}
       {figure.citation && <button className="inline-citation" type="button" onClick={() => actions.openCitation(figure.citation!, actions.reading ? undefined : cite => updateAttributes({ citation: cite }))}>
@@ -96,7 +104,7 @@ function FigureView({ node, updateAttributes }: NodeViewProps) {
       </button>}
     </figcaption>
     <div className="figure-actions">
-      <button type="button" onClick={() => void call('asset:copy-image', { id: figure.assetId }).then(() => actions.notify('图片已复制。')).catch(issue => actions.notify(errorMessage(issue), true))}><Copy size={14} />复制图片</button>
+      <button type="button" onClick={() => void copyImage()}><Copy size={14} />复制图片</button>
       {!actions.reading && <>
         <button type="button" onClick={() => { setCaption(figure.caption); setWidth(figure.width); setForm(true) }}><Pencil size={14} />图题与大小</button>
         <button type="button" onClick={() => actions.pickCitation(cite => updateAttributes({ citation: cite }), figure.citation)}><BookOpen size={14} />{figure.citation ? '编辑图片出处' : '关联图片出处'}</button>

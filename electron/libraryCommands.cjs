@@ -1,7 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
-const { atomicWrite, imageLimit } = require('./assets.cjs');
+const { atomicWrite, imageLimit, fileType } = require('./assets.cjs');
 const { parseEndNote, parseRis, normalizeDoi, exportRis } = require('./references.cjs');
 const { inspectWriting, outputWriting, writingRis } = require('./writing.cjs');
 const { jsonRequest } = require('./remoteHttp.cjs');
@@ -66,13 +66,20 @@ function libraryCommands({ win, dialog, clipboard, ClipboardItem, shell, nativeI
     return true;
   }
 
-  async function decodeImage(workspace, id) {
+  async function decodeImage(workspace, id, conversion) {
     const entry = await workspace.assets.locate(id, 'image');
-    const data = await fs.readFile(entry.filename);
+    let data;
+    let ext = entry.ext;
+    if (ext === 'webp' || ext === 'gif') {
+      if (!(conversion instanceof Uint8Array) || !conversion.byteLength || conversion.byteLength > imageLimit) throw new Error('无法转换图片，请重新打开笔记后再试。');
+      data = Buffer.from(conversion);
+      if (fileType(data) !== 'png') throw new Error('图片转换结果无效。');
+      ext = 'png';
+    } else data = await fs.readFile(entry.filename);
     const image = nativeImage.createFromBuffer(data);
     if (image.isEmpty()) throw new Error('无法解码图片。');
     const { width, height } = image.getSize();
-    return { entry, image, data, width, height };
+    return { mime: ext === 'png' ? 'image/png' : 'image/jpeg', ext, image, data, width, height };
   }
 
   return {
@@ -91,8 +98,8 @@ function libraryCommands({ win, dialog, clipboard, ClipboardItem, shell, nativeI
       const filename = await chooseFile(kind === 'pdf' ? '选择本地 PDF' : '插入图片', kind === 'pdf' ? pdfFilter : imageFilter);
       return filename ? workspace.assets.importFile(filename, kind) : null;
     },
-    'asset:copy-image': async ({ id }) => {
-      const { image } = await decodeImage(getWorkspace(), id);
+    'asset:copy-image': async ({ id, png }) => {
+      const { image } = await decodeImage(getWorkspace(), id, png);
       await clipboard.write([new ClipboardItem({ 'image/png': new Blob([image.toPNG()], { type: 'image/png' }) })]);
     },
     'asset:open-pdf': async ({ id }) => {
@@ -182,18 +189,13 @@ function libraryCommands({ win, dialog, clipboard, ClipboardItem, shell, nativeI
       const inspection = inspectWriting(body, workspace.store, await targetFor(workspace));
       return { target: inspection.target, unmatched: inspection.unmatched, count: inspection.sources.length };
     },
-    'writing:output': async ({ body, name, mode, format }) => {
+    'writing:output': async ({ body, name, mode, format, pngImages }) => {
       const workspace = getWorkspace();
       if (!['endnote', 'plain'].includes(mode) || !['clipboard', 'docx', 'ris'].includes(format)) throw new Error('导出格式无效。');
       if (format === 'ris') return outputFile(name, 'ris', writingRis(body, workspace.store));
       const output = await outputWriting({
         body, store: workspace.store, target: await targetFor(workspace), mode, docx: format === 'docx',
-        images: async id => {
-          const { data, entry, image, width, height } = await decodeImage(workspace, id);
-          return entry.ext === 'webp'
-            ? { data: image.toPNG(), mime: 'image/png', ext: 'png', width, height }
-            : { data, mime: entry.mime, ext: entry.ext, width, height };
-        },
+        images: id => decodeImage(workspace, id, pngImages && Object.hasOwn(pngImages, id) ? pngImages[id] : undefined),
       });
       if (format === 'docx') return outputFile(name, 'docx', output);
       await clipboard.write([new ClipboardItem({ 'text/plain': output.text, 'text/html': output.html })]);

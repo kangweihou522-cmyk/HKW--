@@ -3,6 +3,7 @@ import type { JSONContent } from '@tiptap/react'
 import { BookOpen, Copy, Download, FileText, Link2, Search } from 'lucide-react'
 import { call, errorMessage } from './api'
 import { Modal } from './ui'
+import { prepareWordImages } from './media'
 import type { Note, NoteLink, NoteTarget, WritingInspection } from './types'
 
 export function LinkNotesDialog({ initialLabel, close, choose }: { initialLabel: string; close: () => void; choose: (link: NoteLink) => void }) {
@@ -40,7 +41,9 @@ export function LinkNotesDialog({ initialLabel, close, choose }: { initialLabel:
   </div></Modal>
 }
 
-export function WritingDialog({ body, name, selection, close }: { body: JSONContent; name: string; selection: boolean; close: () => void }) {
+export function WritingDialog({ fullNote, selected, name, close, workspaceId }: { fullNote: JSONContent; selected: JSONContent | null; name: string; close: () => void; workspaceId: string }) {
+  const [selection, selectScope] = useState(Boolean(selected))
+  const body = selection && selected ? selected : fullNote
   const [inspection, setInspection] = useState<WritingInspection | null>(null)
   const [mode, setMode] = useState<'plain' | 'endnote'>('plain')
   const [feedback, setFeedback] = useState('')
@@ -51,19 +54,35 @@ export function WritingDialog({ body, name, selection, close }: { body: JSONCont
     setInspection(result)
     setMode(result.count && !result.unmatched.length ? 'endnote' : 'plain')
   }
-  useEffect(() => { void inspect().catch(issue => setError(errorMessage(issue))) }, [body])
+  useEffect(() => {
+    let live = true
+    setInspection(null)
+    setFeedback('')
+    setError('')
+    void call('writing:inspect', { body }).then(result => {
+      if (!live) return
+      setInspection(result)
+      setMode(result.count && !result.unmatched.length ? 'endnote' : 'plain')
+    }).catch(issue => { if (live) setError(errorMessage(issue)) })
+    return () => { live = false }
+  }, [body])
   async function action(task: () => Promise<void>) {
     setBusy(true); setError(''); setFeedback('')
     try { await task() } catch (issue) { setError(errorMessage(issue)) } finally { setBusy(false) }
   }
   function output(format: 'clipboard' | 'docx' | 'ris') {
     void action(async () => {
-      if (await call('writing:output', { body, name, mode, format })) {
+      const pngImages = format === 'ris' ? undefined : await prepareWordImages(workspaceId, body, (format === 'docx' ? 120 : 28) * 1024 * 1024)
+      if (await call('writing:output', { body, name, mode, format, pngImages })) {
         setFeedback(format === 'clipboard' ? '已复制，可粘贴到 Word。' : format === 'docx' ? 'Word 文件已导出。' : '此稿引用的 RIS 已导出。')
       }
     })
   }
   return <Modal title="复制或导出到 Word" onDismiss={busy ? () => {} : close} className="source-card"><div className="dialog-body">
+    {selected && <div className="writing-options" aria-label="导出范围">
+      <button className="button outline" disabled={busy} aria-pressed={selection} onClick={() => selectScope(true)}>选中内容</button>
+      <button className="button outline" disabled={busy} aria-pressed={!selection} onClick={() => selectScope(false)}>整篇笔记</button>
+    </div>}
     <p className="muted">{selection ? '范围为选中的内容。' : '范围为当前整篇笔记。'}{inspection && `包含 ${inspection.count} 条文献。`}</p>
     <div className="writing-options" aria-label="引文格式">
       <button className="button outline" disabled={busy} aria-pressed={mode === 'plain'} onClick={() => setMode('plain')}>普通引文和文献表</button>
