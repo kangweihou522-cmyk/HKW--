@@ -10,6 +10,18 @@ const APP_NAME = '知页 Zhiye';
 const scopes = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct';
 const empty = () => ({ hostId: `urn:uuid:${randomUUID()}`, accounts: [], selectedId: null });
 function same(a, b) { if (typeof a !== 'string' || typeof b !== 'string') return false; const left = Buffer.from(a); const right = Buffer.from(b); return left.length === right.length && timingSafeEqual(left, right); }
+function sendCallbackResult(response, status) {
+  const nonce = randomBytes(18).toString('base64');
+  const message = status === 200
+    ? '知页授权已完成。请回到应用选择模型并测试连接。'
+    : '知页未能完成授权。请回到应用查看失败步骤或复制诊断。';
+  response.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'`,
+  });
+  response.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>知页 ChatGPT 授权</title>
+<script nonce="${nonce}">history.replaceState(null, '', '/auth/received');</script><p>${message}</p></html>`);
+}
 function validateIdToken(token, { jwks, clientId, nonce, subject, now = Date.now() }) {
   try {
     const parts = token.split('.'); if (parts.length !== 3) throw new Error();
@@ -76,13 +88,20 @@ class ChatGptPlan {
     catch { if (this.pending === pending) this.cancelLogin(); throw new Error('无法打开本机授权回调，请重新连接。'); }
     if (this.pending !== pending) { server.close(); throw new Error('授权已取消。'); }
     pending.redirectUri = `http://127.0.0.1:${server.address().port}/auth/callback`;
+    const expectedUrl = new URL(pending.redirectUri);
     const timer = setTimeout(() => { if (this.pending === pending) { this.lastError = this.failure('authorization', new Error('授权等待超时，请重新连接。')).message; this.cancelLogin(); } }, 300000); timer.unref?.(); pending.timer = timer;
     server.on('request', async (req, res) => {
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8'); res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Connection', 'close');
       let url;
       try { url = new URL(req.url, pending.redirectUri); }
       catch { res.writeHead(400); res.end('授权回调无效。'); return; }
-      if (req.method !== 'GET' || url.pathname !== '/auth/callback' || !same(url.searchParams.get('state'), state)) { res.writeHead(400); res.end('授权回调无效。'); return; }
+      if (req.method !== 'GET' || req.headers.host !== expectedUrl.host || url.origin !== expectedUrl.origin
+        || url.pathname !== expectedUrl.pathname || !same(url.searchParams.get('state'), state)) {
+        res.writeHead(400); res.end('授权回调无效。'); return;
+      }
       if (pending.processing) { res.writeHead(409); res.end('授权处理中。'); return; } pending.processing = true;
       try {
         if (url.searchParams.has('error')) throw Object.assign(new Error('授权未获批准。'), { serviceCode: 'access_denied' });
@@ -102,11 +121,11 @@ class ChatGptPlan {
           const id = `${clientId}:${claims.sub}`; const entry = { id, client_id: clientId, subject: claims.sub, email: claims.email || '', ...this.tokenRecord(tokens), scopes: granted };
           value.accounts = [...value.accounts.filter(a => a.id !== id), entry]; value.selectedId = id;
         });
-        this.sessionVersion++; for (const controller of this.controllers) controller.abort(); this.inferenceVerified = false; this.modelsReady = false; this.webVerified = false; this.diagnostic = null; this.lastError = ''; res.end('知页授权已完成。请回到应用选择模型并测试连接。');
+        this.sessionVersion++; for (const controller of this.controllers) controller.abort(); this.inferenceVerified = false; this.modelsReady = false; this.webVerified = false; this.diagnostic = null; this.lastError = '';
+        sendCallbackResult(res, 200);
       } catch (error) {
         if (this.pending === pending) this.lastError = this.failure('callback', error).message;
-        res.writeHead(400);
-        res.end(this.lastError || '授权未完成。');
+        sendCallbackResult(res, 400);
       }
       finally { if (this.pending === pending) this.cancelLogin(); }
     });
@@ -180,7 +199,7 @@ class ChatGptPlan {
       if (!models.some(m => m.id === selected)) throw new Error('所选模型不在当前账户目录中，请刷新模型。');
       const res = await this.http(`${RESOURCE}/responses`, {
         method: 'POST', timeout, signal: requestSignal, maxBytes: 12 * 1024 * 1024,
-        headers: { Authorization: `Bearer ${account.access_token}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${account.access_token}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         body: JSON.stringify({
           model: selected, instructions, input: [{ role: 'user', content: prompt }], store: false, stream: true,
           ...(webSearch ? { tools: [{ type: 'web_search' }], tool_choice: 'required' } : {}),
@@ -215,7 +234,17 @@ class ChatGptPlan {
   async logout() {
     this.close(); const data = await this.data(); const account = data.accounts.find(a => a.id === data.selectedId); let revoked = !account?.refresh_token;
     if (account?.refresh_token) {
-      try { const info = await this.discovery(); if (info.revocation_endpoint) { const res = await this.http(info.revocation_endpoint, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ token: account.refresh_token, token_type_hint: 'refresh_token', client_id: account.client_id }).toString(), timeout: 10000 }); res.resume(); revoked = true; } } catch { /* Local sign-out still removes credentials. */ }
+      try {
+        const info = await this.discovery();
+        if (info.revocation_endpoint) {
+          const response = await this.http(info.revocation_endpoint, {
+            method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 10000,
+            body: new URLSearchParams({ token: account.refresh_token, token_type_hint: 'refresh_token', client_id: account.client_id }).toString(),
+          });
+          for await (const _chunk of response) { /* Consume the bounded response before confirming revocation. */ }
+          revoked = true;
+        }
+      } catch { /* Local sign-out still removes credentials. */ }
     }
     await this.vault.update(value => { const entry = value.accounts.find(a => a.id === data.selectedId); if (entry) for (const key of ['access_token', 'refresh_token', 'id_token', 'expiresAt']) delete entry[key]; });
     this.inferenceVerified = false; this.modelsReady = false; this.webVerified = false; this.diagnostic = null; this.lastError = '';

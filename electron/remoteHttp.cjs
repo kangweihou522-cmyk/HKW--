@@ -1,4 +1,5 @@
 const https = require('node:https');
+const { Readable } = require('node:stream');
 const { responseError } = require('./chatGptDiagnostics.cjs');
 
 function request(url, { method = 'GET', headers = {}, body, signal, timeout = 120000, maxBytes = 4 * 1024 * 1024 } = {}) {
@@ -30,11 +31,76 @@ function request(url, { method = 'GET', headers = {}, body, signal, timeout = 12
     req.on('error', reject); req.end(body);
   });
 }
-async function jsonRequest(url, options) {
-  const res = await request(url, options); const chunks = [];
+async function readJson(res) {
+  const chunks = [];
   for await (const chunk of res) chunks.push(chunk);
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
   catch { throw new Error('服务未返回有效 JSON。'); }
+}
+async function jsonRequest(url, options) {
+  return readJson(await request(url, options));
+}
+
+async function* limitedFetchBody(body, maxBytes, truncate = false) {
+  if (!body) return;
+  const reader = body.getReader();
+  let remaining = maxBytes;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      if (!truncate && value.byteLength > remaining) throw new Error('服务响应超过大小限制。');
+      const chunk = value.subarray(0, remaining);
+      if (chunk.byteLength) yield Buffer.from(chunk);
+      remaining -= chunk.byteLength;
+      if (truncate && !remaining) return;
+    }
+  } finally { await reader.cancel().catch(() => {}); }
+}
+
+// Electron's net.fetch uses Chromium and reads the desktop's system proxy configuration.
+function createFetchTransport(fetch) {
+  async function fetchRequest(url, {
+    method = 'GET', headers = {}, body, signal, timeout = 25000, maxBytes = 4 * 1024 * 1024,
+  } = {}) {
+    const address = new URL(url);
+    if (address.protocol !== 'https:' || address.username || address.password) throw new Error('远程服务必须使用 HTTPS。');
+    const deadline = AbortSignal.timeout(timeout);
+    const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    let response;
+    try {
+      response = await fetch(address.href, {
+        method, headers, body, signal: requestSignal,
+        credentials: 'omit', redirect: 'error', cache: 'no-store',
+      });
+    } catch (error) {
+      if (requestSignal.aborted) throw requestSignal.reason;
+      const code = error.message?.match(/\bnet::(ERR_[A-Z0-9_]{1,80})\b/)?.[1];
+      throw Object.assign(new Error('无法连接 OpenAI 官方服务，请检查本机网络后重试。'), { code });
+    }
+    const responseHeaders = Object.fromEntries(response.headers);
+    const webpage = /^text\/html\b/i.test(responseHeaders['content-type'] || '');
+    if (!response.ok || webpage) {
+      const chunks = [];
+      try {
+        for await (const chunk of limitedFetchBody(response.body, 32 * 1024, true)) chunks.push(chunk);
+      } catch (error) {
+        if (requestSignal.aborted) throw requestSignal.reason;
+      }
+      const failure = responseError(response.status, responseHeaders, Buffer.concat(chunks).toString('utf8'));
+      if (webpage) failure.webpage = true;
+      throw failure;
+    }
+    const stream = Readable.from(limitedFetchBody(response.body, maxBytes));
+    stream.headers = responseHeaders;
+    return stream;
+  }
+  return {
+    request: fetchRequest,
+    jsonRequest: async (url, options = {}) => readJson(await fetchRequest(url, {
+      ...options, headers: { Accept: 'application/json', ...options.headers },
+    })),
+  };
 }
 async function consumeSse(stream, onEvent) {
   const decoder = new TextDecoder(); let pending = '';
@@ -50,4 +116,4 @@ async function consumeSse(stream, onEvent) {
   for await (const chunk of stream) { pending += decoder.decode(chunk, { stream: true }); pending = pending.replace(/\r\n/g, '\n'); await lines(); }
   pending += decoder.decode(); if (pending.trim()) { pending += '\n\n'; await lines(); }
 }
-module.exports = { request, jsonRequest, consumeSse };
+module.exports = { request, jsonRequest, createFetchTransport, consumeSse };

@@ -1,9 +1,10 @@
-const { app, BrowserWindow, ClipboardItem, clipboard, dialog, ipcMain, Menu, nativeImage, protocol, shell } = require('electron');
+const { app, BrowserWindow, ClipboardItem, clipboard, dialog, ipcMain, Menu, nativeImage, net, protocol, shell } = require('electron');
 const fs = require('node:fs/promises');
 const { mkdirSync } = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { ChatGptPlan } = require('./chatGptPlan.cjs');
+const { createFetchTransport } = require('./remoteHttp.cjs');
 const { KnowledgeAssistant } = require('./assistant.cjs');
 const { webUrl } = require('./document.cjs');
 const { libraryCommands } = require('./libraryCommands.cjs');
@@ -53,7 +54,12 @@ async function launch() {
   } catch (error) {
     failedWorkspace = { location, error: error.message };
   }
-  plan = new ChatGptPlan({ appPaths: { dataDir: profile } });
+  const network = createFetchTransport(net.fetch);
+  plan = new ChatGptPlan({
+    appPaths: { dataDir: profile },
+    planJsonRequest: network.jsonRequest,
+    planRequest: network.request,
+  });
   protocol.handle('zhiye-media', request => currentWorkspace
     ? currentWorkspace.assets.response(request, currentWorkspace.marker.id)
     : new Response(null, { status: 404 }));

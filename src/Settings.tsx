@@ -57,7 +57,7 @@ export function Settings({ startTab, account, accountError, refresh, login, dism
         </div>
         {tab === 'chat' ? <section className="settings-section">
           <div className="setting-title">
-            <div><h3>连接 ChatGPT</h3><p>在默认浏览器授权，符合条件的 AI 请求使用你的 ChatGPT 套餐。</p></div>
+            <div><h3>连接 ChatGPT</h3><p>在默认浏览器授权。知页接下来的授权和模型请求使用系统网络设置。</p></div>
             <span className={`connection-badge ${account?.connected ? 'online' : ''}`}>{account?.connecting ? '等待授权' : account?.connected ? '已授权' : '未授权'}</span>
           </div>
           <ol className="connection-steps" aria-label="连接验证">

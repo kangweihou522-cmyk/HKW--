@@ -43,6 +43,8 @@ function diagnose(stage, error) {
   };
   let guidance = Object.hasOwn(known, code) ? known[code] : '';
   if (error.region) guidance = 'OpenAI 返回了服务地区限制，请核对官方支持的服务地区及账户工作区设置。';
+  if (error.webpage && !error.region) guidance = '此次请求收到了网页响应。请检查知页使用的系统网络设置，并复制诊断。';
+  if (/^ERR_[A-Z0-9_]+$/.test(code)) guidance = '连接 OpenAI 官方服务失败，请检查本机系统网络设置。';
   if (!guidance && status === 403) guidance = stage === 'web-search'
     ? '联网工具的权限或模型能力可能受限。可先测试普通对话，或使用「网页继续」。'
     : 'OpenAI 拒绝了此步骤。请核对当前账户、工作区及套餐授权，并保留诊断信息。';
